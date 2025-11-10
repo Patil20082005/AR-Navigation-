@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Smart Campus — Ground Floor (L-shape) AR + Shortest Path</title>
+  <style>
+    :root{ --accent:#0b76ef; --bg:#f7f7f9 }
+    body{font-family:Inter,system-ui,Segoe UI,Arial;margin:0;background:var(--bg);color:#222}
+    header{background:linear-gradient(90deg,#0b76ef,#3ac1ff);color:white;padding:12px 18px}
+    .wrap{display:grid;grid-template-columns:360px 1fr;gap:18px;padding:18px}
+    .card{background:white;border-radius:12px;padding:14px;box-shadow:0 6px 18px rgba(15,20,30,0.06)}
+    h1{margin:0;font-size:18px}
+    label{display:block;margin-top:10px;font-size:13px}
+    select,input,button{width:100%;padding:8px;border-radius:8px;border:1px solid #ddd;font-size:14px}
+    #mapwrap{position:relative;height:760px;background:linear-gradient(180deg,#eef4ff,#fff);border-radius:12px;overflow:hidden}
+    #svgmap{width:100%;height:100%;display:block}
+    .controls{display:flex;gap:8px;margin-top:10px}
+    .small{font-size:12px;padding:7px}
+    #camera{position:absolute;inset:0;object-fit:cover;z-index:1}
+    #overlay{position:absolute;inset:0;z-index:2;pointer-events:none}
+    .arrow{position:absolute;left:50%;top:22%;transform-origin:center center;transform:translateX(-50%) rotate(0deg);font-size:48px}
+    .legend{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+    .dot{width:12px;height:12px;border-radius:50%;display:inline-block;margin-right:6px}
+    footer{padding:12px 18px;font-size:13px;color:#444}
+    .room-label{font-size:13px;fill:#022b4a;font-weight:600}
+    @media (max-width:900px){.wrap{grid-template-columns:1fr;}}
+  </style>
+</head>
+<body>
+  <header><h1>Smart Campus — Ground Floor (L-shape) AR + Shortest Path</h1></header>
+
+  <div class="wrap">
+    <div class="card" style="height:760px;overflow:auto">
+      <strong>Controls</strong>
+      <p style="margin:6px 0 0;font-size:13px;color:#555">Click on the map to set your current position. Or select Start & Destination and click <em>Compute Shortest Path</em>. On mobile use <em>Start AR</em> to allow camera and orientation access.</p>
+
+      <label>Start node</label>
+      <select id="start"></select>
+
+      <label>Destination</label>
+      <select id="end"></select>
+
+      <div class="controls">
+        <button id="compute" class="small">Compute Shortest Path</button>
+        <button id="clear" class="small">Clear</button>
+      </div>
+
+      <div class="controls" style="margin-top:8px">
+        <button id="startAR" class="small">Start AR</button>
+        <button id="stopAR" class="small">Stop AR</button>
+      </div>
+
+      <div class="legend card" style="margin-top:12px">
+        <div><span class="dot" style="background:var(--accent)"></span>Nodes</div>
+        <div><span class="dot" style="background:#3ac1ff"></span>Path</div>
+        <div><span class="dot" style="background:#999"></span>Current Position</div>
+      </div>
+
+      <label style="margin-top:12px">Path output</label>
+      <div id="pathout" class="card" style="min-height:80px;padding:10px"></div>
+
+      <label style="margin-top:12px">Notes</label>
+      <ul style="font-size:13px;color:#555">
+        <li>Serve over <code>localhost</code> or HTTPS for camera & DeviceOrientation to work.</li>
+        <li>Test on a modern mobile browser for best AR experience.</li>
+        <li>Click map repeatedly to simulate walking; the arrow points to next waypoint.</li>
+      </ul>
+    </div>
+
+    <div id="mapwrap" class="card">
+      <video id="camera" autoplay muted playsinline></video>
+      <div id="overlay">
+        <div id="arrow" class="arrow" style="display:none">⬆</div>
+      </div>
+
+      <!-- SVG canvas: L-shaped layout (horizontal corridor then vertical down) -->
+      <svg id="svgmap" viewBox="0 0 1200 760" xmlns="http://www.w3.org/2000/svg">
+        <g id="edges" stroke="#cbd5e1" stroke-width="4" stroke-linecap="round" fill="none"></g>
+        <g id="pathlayer" stroke="#3ac1ff" stroke-width="6" stroke-linecap="round" fill="none"></g>
+        <g id="nodes"></g>
+      </svg>
+    </div>
+  </div>
+
+  <footer>Prototype — L-shaped ground floor. Click to set position and try AR.</footer>
+
+<script>
+// ----------------- L-shaped ground floor nodes -----------------
+// Horizontal corridor (left -> right) then vertical down
+const nodes = {
+  Principal:    {id:'Principal',    name:'Principal Chamber', x:80,  y:120},
+  VicePrincipal:{id:'VicePrincipal',name:'Vice Principal',   x:220, y:120},
+  Waiting:      {id:'Waiting',      name:'Waiting Room',      x:360, y:120},
+  Lab1:         {id:'Lab1',         name:'Lab 1',             x:520, y:120},
+  Lab2:         {id:'Lab2',         name:'Lab 2',             x:700, y:120},
+  Lab3:         {id:'Lab3',         name:'Lab 3',             x:880, y:120},
+  Millennium:   {id:'Millennium',   name:'Millennium Block',  x:1000,y:120},
+
+  // corner point where corridor turns down (near Millennium)
+  Corner:       {id:'Corner',       name:'Corridor Corner',   x:1000,y:200},
+
+  // Vertical corridor down from Corner
+  Lab4:         {id:'Lab4',         name:'Lab 4',             x:1000,y:320},
+  Lab5:         {id:'Lab5',         name:'Lab 5',             x:1000,y:440},
+  Lab6:         {id:'Lab6',         name:'Lab 6',             x:1000,y:560},
+  Seminar:      {id:'Seminar',      name:'Seminar Hall',      x:1000,y:640},
+  StaffEnd:     {id:'StaffEnd',     name:'Staff Rooms',       x:920, y:640},
+  Rest:         {id:'Rest',         name:'Rest Room',         x:1080,y:640},
+
+  // Stairs and Lift placed near bottom-right
+  Stairs:       {id:'Stairs',       name:'Stairs',            x:1160,y:560},
+  Lift:         {id:'Lift',         name:'Lift',              x:1160,y:440}
+};
+
+// Edges between nodes (undirected). We'll compute weights from euclidean distance.
+const edges = [
+  // horizontal corridor
+  ['Principal','VicePrincipal'],
+  ['VicePrincipal','Waiting'],
+  ['Waiting','Lab1'],
+  ['Lab1','Lab2'],
+  ['Lab2','Lab3'],
+  ['Lab3','Millennium'],
+  ['Millennium','Corner'],
+
+  // vertical corridor downwards
+  ['Corner','Lab4'],
+  ['Lab4','Lab5'],
+  ['Lab5','Lab6'],
+  ['Lab6','Seminar'],
+
+  // small lateral connections (to mimic doors / cross links)
+  ['Waiting','Lab4'],
+  ['Lab1','Lab5'],
+  ['Lab2','Lab6'],
+  ['Lab3','Seminar'],
+
+  // staff/rest area connections
+  ['Seminar','StaffEnd'],
+  ['Seminar','Rest'],
+
+  // stairs & lift connect to vertical corridor
+  ['Lift','Lab5'],
+  ['Stairs','Lab6']
+];
+
+function distance(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy); }
+
+// build adjacency list
+const graph = {};
+for(const k in nodes) graph[k]=[];
+for(const [u,v] of edges){
+  const w = distance(nodes[u], nodes[v]);
+  graph[u].push({to:v,w}); graph[v].push({to:u,w});
+}
+
+// ----------------- Render SVG map -----------------
+const svg = document.getElementById('svgmap');
+const nodesG = document.getElementById('nodes');
+const edgesG = document.getElementById('edges');
+const pathLayer = document.getElementById('pathlayer');
+
+function renderMap(){
+  edgesG.innerHTML=''; nodesG.innerHTML='';
+
+  // draw edges
+  for(const [u,v] of edges){
+    const a = nodes[u], b = nodes[v];
+    const line = document.createElementNS('http://www.w3.org/2000/svg','line');
+    line.setAttribute('x1',a.x); line.setAttribute('y1',a.y); line.setAttribute('x2',b.x); line.setAttribute('y2',b.y);
+    line.setAttribute('stroke-width', Math.max(3, Math.min(6, distance(a,b)/60)));
+    edgesG.appendChild(line);
+  }
+
+  // draw nodes
+  for(const k in nodes){
+    const n = nodes[k];
+    const g = document.createElementNS('http://www.w3.org/2000/svg','g');
+    g.setAttribute('transform', translate(${n.x},${n.y}));
+    g.setAttribute('data-id', n.id);
+    const circle = document.createElementNS('http://www.w3.org/2000/svg','circle');
+    circle.setAttribute('r',12); circle.setAttribute('fill','#0b76ef'); circle.setAttribute('stroke','#fff'); circle.setAttribute('stroke-width',3);
+    g.appendChild(circle);
+    const txt = document.createElementNS('http://www.w3.org/2000/svg','text');
+    txt.setAttribute('x',18); txt.setAttribute('y',6); txt.setAttribute('font-size',13); txt.setAttribute('fill','#073b6b');
+    txt.textContent = n.name;
+    g.appendChild(txt);
+    nodesG.appendChild(g);
+  }
+}
+renderMap();
+
+// ----------------- UI selects -----------------
+const startSel = document.getElementById('start'), endSel = document.getElementById('end');
+for(const k in nodes){
+  const opt = document.createElement('option'); opt.value = k; opt.textContent = nodes[k].name;
+  startSel.appendChild(opt.cloneNode(true)); endSel.appendChild(opt.cloneNode(true));
+}
+startSel.value = 'Principal'; endSel.value = 'Seminar';
+
+// ----------------- Dijkstra -----------------
+function dijkstra(start){
+  const dist = {}, prev = {}, Q = new Set(Object.keys(graph));
+  for(const v of Q){ dist[v]=Infinity; prev[v]=null; }
+  dist[start]=0;
+  while(Q.size){
+    let u=null, best=Infinity;
+    for(const x of Q) if(dist[x]<best){ best=dist[x]; u=x; }
+    if(u===null) break;
+    Q.delete(u);
+    for(const e of graph[u]){
+      const alt = dist[u] + e.w;
+      if(alt < dist[e.to]){ dist[e.to]=alt; prev[e.to]=u; }
+    }
+  }
+  return {dist, prev};
+}
+function shortestPath(s,t){
+  const {dist, prev} = dijkstra(s);
+  if(!isFinite(dist[t])) return null;
+  const path = []; let u=t; while(u){ path.unshift(u); u = prev[u]; }
+  return {path, dist: dist[t]};
+}
+
+// ----------------- Map interactions -----------------
+let currentPos = null; // svg coords
+let currentRoute = null; let currentStepIndex = 0; let nextTarget = null;
+
+const svgEl = document.getElementById('svgmap');
+svgEl.addEventListener('click', (ev)=>{
+  const pt = svgEl.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
+  const ctm = svgEl.getScreenCTM().inverse();
+  const loc = pt.matrixTransform(ctm);
+  currentPos = {x: loc.x, y: loc.y};
+  drawCurrentPos();
+});
+
+function drawCurrentPos(){
+  const old = document.getElementById('curpos'); if(old) old.remove();
+  if(!currentPos) return;
+  const g = document.createElementNS('http://www.w3.org/2000/svg','g'); g.id='curpos';
+  const c = document.createElementNS('http://www.w3.org/2000/svg','circle');
+  c.setAttribute('cx', currentPos.x); c.setAttribute('cy', currentPos.y); c.setAttribute('r',10);
+  c.setAttribute('fill','#999'); c.setAttribute('stroke','#fff'); c.setAttribute('stroke-width',3);
+  g.appendChild(c); svgEl.appendChild(g);
+}
+
+// ----------------- Compute & draw path -----------------
+document.getElementById('compute').addEventListener('click', ()=>{
+  const s = startSel.value, e = endSel.value;
+  const res = shortestPath(s,e);
+  const out = document.getElementById('pathout'); pathLayer.innerHTML='';
+  if(!res){ out.textContent = 'No path found'; return; }
+  out.textContent = `Path (${res.dist.toFixed(1)} px): ` + res.path.map(k=>nodes[k].name).join(' → ');
+  const pts = res.path.map(k=>${nodes[k].x},${nodes[k].y}).join(' ');
+  const poly = document.createElementNS('http://www.w3.org/2000/svg','polyline');
+  poly.setAttribute('points', pts); poly.setAttribute('fill','none'); poly.setAttribute('stroke','#3ac1ff');
+  poly.setAttribute('stroke-width','6'); poly.setAttribute('stroke-linecap','round');
+  pathLayer.appendChild(poly);
+  currentRoute = res.path; currentStepIndex = 1; updateNextTarget();
+});
+
+document.getElementById('clear').addEventListener('click', ()=>{
+  pathLayer.innerHTML=''; document.getElementById('pathout').textContent=''; currentRoute=null; currentStepIndex=0; nextTarget=null; arrow.style.display='none';
+});
+
+// ----------------- AR overlay (camera + orientation) -----------------
+const video = document.getElementById('camera');
+const arrow = document.getElementById('arrow');
+let stream=null, watchingOrientation=false;
+
+async function startCamera(){
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    video.srcObject = stream; video.style.display='block';
+  }catch(e){
+    alert('Camera access denied or not available. Open on mobile and allow camera permissions.');
+  }
+}
+function stopCamera(){ if(stream){ for(const t of stream.getTracks()) t.stop(); } video.srcObject=null; video.style.display='none'; }
+
+function updateNextTarget(){
+  if(!currentRoute || currentStepIndex>=currentRoute.length){ nextTarget=null; arrow.style.display='none'; return; }
+  const id = currentRoute[currentStepIndex]; nextTarget = nodes[id]; arrow.style.display='block';
+}
+
+function angleToTarget(deviceHeadingDeg){
+  if(!currentPos || !nextTarget) return 0;
+  const dx = nextTarget.x - currentPos.x, dy = nextTarget.y - currentPos.y;
+  const angleToPoint = (Math.atan2(-dy, dx) * 180/Math.PI + 90 + 360) % 360;
+  const rot = (angleToPoint - deviceHeadingDeg + 360) % 360;
+  return rot;
+}
+
+function handleOrientation(ev){
+  let heading = null;
+  if(ev.webkitCompassHeading) heading = ev.webkitCompassHeading;
+  else if(ev.alpha != null) heading = (360 - ev.alpha);
+  if(heading==null) heading = 0;
+  const rot = angleToTarget(heading);
+  arrow.style.transform = translateX(-50%) rotate(${rot}deg);
+}
+
+async function startAR(){
+  await startCamera();
+  if(typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function'){
+    try{
+      const perm = await DeviceOrientationEvent.requestPermission();
+      if(perm !== 'granted') alert('Orientation permission denied; arrow may not rotate.');
+    }catch(e){ console.warn('Orientation permission error', e); }
+  }
+  if(!watchingOrientation){ window.addEventListener('deviceorientation', handleOrientation, true); watchingOrientation=true; }
+  updateNextTarget();
+}
+
+function stopAR(){ stopCamera(); if(watchingOrientation){ window.removeEventListener('deviceorientation', handleOrientation, true); watchingOrientation=false; } arrow.style.display='none'; }
+
+document.getElementById('startAR').addEventListener('click', async ()=>{ await startAR(); });
+document.getElementById('stopAR').addEventListener('click', stopAR);
+
+// ----------------- step progression when user reaches waypoint -----------------
+function stepCheck(){
+  if(!currentPos || !nextTarget) return;
+  const d = Math.hypot(nextTarget.x-currentPos.x, nextTarget.y-currentPos.y);
+  if(d < 40){
+    currentStepIndex++;
+    updateNextTarget();
+    if(currentRoute){
+      const path = currentRoute.slice(currentStepIndex-1);
+      if(path.length>1){
+        pathLayer.innerHTML='';
+        const pts = path.map(k=>${nodes[k].x},${nodes[k].y}).join(' ');
+        const poly = document.createElementNS('http://www.w3.org/2000/svg','polyline');
+        poly.setAttribute('points',pts); poly.setAttribute('fill','none'); poly.setAttribute('stroke','#3ac1ff');
+        poly.setAttribute('stroke-width','6'); pathLayer.appendChild(poly);
+      } else { pathLayer.innerHTML=''; }
+    }
+  }
+}
+setInterval(stepCheck, 700);
+
+</script>
+</body>
+</html>
